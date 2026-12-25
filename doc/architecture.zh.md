@@ -915,6 +915,12 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 
 每个 worker 同时只运行一个 doctor 请求. 请求身份和已提交绑定/运行时/客户端快照栅栏拒绝过时结果; 超时或状态改变要求重新诊断, 不报告陈旧成功. 开启且连接/启动中会话的历史文件缺失为 `WARN`, 因为可能尚未持久化; 开启且已释放会话缺历史为 `FAIL`, 已关闭绑定缺历史为 `WARN`. 可用磁盘低于 1 GiB 为 `WARN`, 低于 128 MiB 为 `FAIL`; 平台探针不可用为 `WARN`. Linux 在 [`doctor_disk_linux.go`](../internal/bridge/doctor_disk_linux.go)使用文件系统可用块数计算.
 
+### 离线运维检查
+
+`--lint` 复用启动时的 TOML 解码, 配置验证和本地 OMP 可执行文件查找, 但在创建目录, 写出扩展, 加锁, 打开数据库或启动 bridge 前返回. 原有 `--check` 和 daemon 行为不变. lint 不返回解析后的配置.
+
+可选队列报告使用[只读 SQLite URI](https://sqlite.org/uri.html), 单个[快照事务](https://sqlite.org/isolation.html)和受限的 [SQLite authorizer](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.set_authorizer). 仅读取 schema 元数据及队列状态和时间列. SQL 把未知状态合并为同一数字类别. 待发送项从最近更新时间与重试截止时间中较晚者计算逾期时长. 同一对话的顺序约束仍可推迟发送; 等待时长不等于应重放. SQLite 保留正常 [WAL 读者协调](https://sqlite.org/wal.html), 工具不会对活动库设置 immutable 模式. 合成数据测试: `just test-ops`.
+
 ## 持久化与恢复
 
 [`internal/store/store.go`](../internal/store/store.go) 保存 bridge metadata 和 Telegram 输入/输出, 不维护第二份 OMP transcript 或模型上下文. `storage.data_dir/omp-telegram.db` 使用 WAL, 5 秒 busy timeout 和单个数据库连接. 数据目录不能允许 group 或 world 写入; 数据库必须是普通文件, 权限设为 `0600`.

@@ -915,6 +915,12 @@ Delivery diagnostics use one context-aware read-only SQLite statement on the exi
 
 Only one doctor request runs per worker. Request identity plus a committed-binding/runtime/client snapshot fence rejects obsolete results; timeout or state change requests a fresh diagnostic rather than reporting a stale success. Missing history on a connected/starting open session is `WARN` because it may not yet be persisted; missing history on an open released session is `FAIL`, and on a closed binding is `WARN`. Disk availability is `WARN` below 1 GiB and `FAIL` below 128 MiB; unavailable platform probes report `WARN`. Linux uses available filesystem blocks in [`doctor_disk_linux.go`](../internal/bridge/doctor_disk_linux.go).
 
+### Offline operator checks
+
+The `--lint` path uses the same TOML decoder and setting validation as startup, including local OMP executable lookup. It exits before filesystem preparation, extension materialization, daemon locking, store open or bridge startup. The legacy `--check` and daemon paths keep their existing behavior. Lint does not return the resolved configuration.
+
+The optional queue report uses a [read-only SQLite URI](https://sqlite.org/uri.html), one [snapshot transaction](https://sqlite.org/isolation.html) and an allowlisted [SQLite authorizer](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.set_authorizer). It reads only schema metadata and queue state/timing columns. Unknown states become a single numeric bucket at the SQL boundary. For pending outputs, overdue age starts at the later of the last update and retry deadline; per-conversation ordering can still delay a due message. Age is not a replay decision. SQLite handles normal [WAL reader coordination](https://sqlite.org/wal.html); the tool never sets immutable mode on a live store. Synthetic tests: `just test-ops`.
+
 ## Persistence and recovery
 
 [`internal/store/store.go`](../internal/store/store.go) stores bridge metadata and Telegram input/output, not a second OMP transcript or model context. `storage.data_dir/omp-telegram.db` uses WAL, a 5-second busy timeout, and one open connection. The data directory must not be group- or world-writable; the database must be a regular file and is protected with mode `0600`.

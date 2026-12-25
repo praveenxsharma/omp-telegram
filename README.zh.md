@@ -183,7 +183,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 ~/tool/omp-telegram/omp-telegram
 ```
 
-`--check` 检查本地配置, 查找 omp 可执行文件, 并创建配置中的数据及工作目录. 它不验证 Telegram 或模型认证. 最后一条命令前台运行服务, Ctrl-C 退出.
+`--check` 检查本地配置, 查找 omp 可执行文件, 并创建配置中的数据及工作目录. 它不验证 Telegram 或模型认证. 部署前可先运行 `omp-telegram --lint -c /path/to/config.toml`: 检查配置并查找 OMP 可执行文件, 不创建目录或释放扩展. 未知配置项导致失败且仅显示行列号. 退出码 0 表示通过, 1 表示配置无效, 2 表示参数使用错误. 此模式不验证目录可写或服务就绪. 最后一条命令前台运行服务, Ctrl-C 退出.
 
 ### 开始 session
 
@@ -622,6 +622,19 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 如果升级改变了已启用的内嵌扩展缓存路径, 即使 `omp.args` 不变, 已保存的预设也可能失效. 升级前记录各话题预设和预期的全局默认预设. 恢复各话题的选择前, 先启用 `omp.args_per_topic` 并重启服务; 全局模式下 `/args` 只修改全局选择. 先用不带编号的 `/args` 查看当前生效预设, 这不会启动 OMP. 仅在确实需要恢复选择时使用 `/args <编号>`: 对于仍开启的绑定, 应用预设可能启动或重启 OMP, 并选择其 `default` 模型角色. 每次保存也会更新全局默认, 因此最后应在适合使用默认预设的对话中保存预期的默认选择.
 
 只授权可信用户. 服务使用其 OS 用户的文件系统权限和环境运行; 群成员即使无权控制 bot, 也可能看到 prompt 和回复. 请保护 bot token.
+
+### 离线队列报告
+
+在源码目录运行可选的[队列报告](tools/ops/queue_report.py), 需要 Python 3.10+ 和 SQLite 3.37+. 只需本机 bridge 数据库的读取权限, 不需要 Telegram token, OMP 进程或网络连接:
+
+```sh
+python3 tools/ops/queue_report.py /path/to/omp-telegram.db
+python3 tools/ops/queue_report.py /path/to/omp-telegram.db --json --fail-on-attention
+```
+
+报告显示各状态的条数, 最近的失败和结果不确定项 (默认 24 小时), 以及逾期至少 300 秒的待处理项. 尚未到重试时间的发送单独统计, 正在运行的任务不会被认定为卡住. 可用 `--recent-hours`, `--stall-seconds` 和 `--timeout` 调整. 工具不查询消息, 标识符或路径, 不确认, 重放或修改记录. 共享前仍应检查汇总数量.
+
+默认退出码 0 表示报告生成成功. 使用 `--fail-on-attention` 时, 最近的失败或不确定项, 逾期待处理项或不识别的状态会返回 1. 退出码 2 表示未能生成报告. 统计只涵盖仍保留的记录, 不代表服务在线或消息已送达; 重新发送结果不确定的任务前请先检查服务. 工具支持 schema 28. 在线 WAL 库的主文件和 WAL/SHM 辅助文件必须保留在同一本地文件系统上.
 
 ## 日志
 

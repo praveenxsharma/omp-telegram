@@ -183,7 +183,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 ~/tool/omp-telegram/omp-telegram
 ```
 
-`--check` validates local configuration, finds the omp executable, and creates configured data and workspace directories. It does not test Telegram or model authentication. The final command runs in the foreground; Ctrl-C stops it.
+`--check` validates local configuration, finds the omp executable, and creates configured data and workspace directories. It does not test Telegram or model authentication. For deployment preflight, use `omp-telegram --lint -c /path/to/config.toml`: it validates settings and finds the OMP executable but never prepares directories or extensions. Unknown keys fail with their line and column only. Exit 0 means lint passed, 1 means invalid settings, and 2 means invalid flag use. Lint cannot prove filesystem write access or service readiness. The final command runs in the foreground; Ctrl-C stops it.
 
 ### Start a session
 
@@ -623,6 +623,19 @@ Startup upgrades the Bridge database to schema 28 even if `omp.args_per_topic` i
 An upgrade that changes the cached path of an enabled bundled extension can invalidate saved presets even if `omp.args` is unchanged. Record the intended topic choices and global default before upgrading. To restore individual topic choices, first enable `omp.args_per_topic` and restart the service; in global mode `/args` changes only the global choice. Use `/args` without a number to inspect the effective preset without starting OMP. Apply `/args <number>` only where the choice needs restoring: on an open binding, applying a preset can restart OMP and select its `default` model role. Each save also changes the global default, so make the intended default the last saved choice, in a conversation where that choice is appropriate.
 
 Authorize trusted users only. The service runs with the filesystem permissions and environment of its OS user, and group members may see prompts and replies even when they cannot control the bot. Keep the bot token private.
+
+### Offline queue report
+
+From a source checkout, run the optional [queue report](tools/ops/queue_report.py) with Python 3.10+ and SQLite 3.37+. It needs read access to the local bridge database, not a Telegram token, an OMP process or a network connection:
+
+```sh
+python3 tools/ops/queue_report.py /path/to/omp-telegram.db
+python3 tools/ops/queue_report.py /path/to/omp-telegram.db --json --fail-on-attention
+```
+
+The report shows state counts, recent failures and uncertain items (24 hours by default), and pending work overdue by at least 300 seconds. Future retries are counted separately; an already running prompt is not treated as stuck. Override with `--recent-hours`, `--stall-seconds` and `--timeout`. The report never selects messages, identifiers or paths. Review aggregate counts before sharing. No records are acknowledged, replayed or changed.
+
+Exit 0 means the report ran; with `--fail-on-attention`, exit 1 flags recent failures/uncertainty, overdue pending items or unrecognized states. Exit 2 means no report is available. Counts describe retained records, not daemon liveness or confirmed Telegram delivery. Check the running service and investigate before resending uncertain work. Schema 28 is supported; for a live WAL store, leave the database and its WAL/SHM sidecars together on the same local filesystem.
 
 ## Logging
 
