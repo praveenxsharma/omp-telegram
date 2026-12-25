@@ -383,3 +383,21 @@ func TestStrictLintDoesNotPrepareRuntimeOrExposeInput(t *testing.T) {
 		}
 	}
 }
+
+func TestLintRejectsExplicitProgressModeMistakes(t *testing.T) {
+	for _, value := range []string{"typo", "${SECRET_MISSING_PROGRESS_MODE}"} {
+		path := cliConfig(t, "")
+		source, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source = bytes.Replace(source, []byte("[telegram]\n"), []byte("[telegram]\nprogress_mode = '"+value+"'\n"), 1)
+		if err = os.WriteFile(path, source, 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, diag, err := cliCommand(t, false, "--lint", "-c", path)
+		if err == nil || out != "" || strings.Contains(diag, value) {
+			t.Fatal("lint accepted invalid mode or exposed input")
+		}
+	}
+}

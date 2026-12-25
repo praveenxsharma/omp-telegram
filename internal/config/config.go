@@ -92,7 +92,7 @@ type ompFileConfig struct {
 }
 
 type ompEnvironmentFileConfig struct {
-	Mode  string    `toml:"mode"`
+	Mode  *string   `toml:"mode"`
 	Allow *[]string `toml:"allow"`
 	Deny  *[]string `toml:"deny"`
 }
@@ -170,9 +170,8 @@ func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 			ProgressRecentTools: int64(DefaultProgressRecentTools),
 		},
 		OMP: ompFileConfig{
-			Binary:      "omp",
-			Args:        "${OMP_TELEGRAM_ARGS}",
-			Environment: ompEnvironmentFileConfig{Mode: "denylist"},
+			Binary: "omp",
+			Args:   "${OMP_TELEGRAM_ARGS}",
 		},
 		Storage: storageFileConfig{
 			WorkspaceRoot:         "${OMP_TELEGRAM_WORKSPACE_ROOT}",
@@ -227,6 +226,12 @@ func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 		return c, err
 	}
 	c.FinalActions = raw.Telegram.FinalActions
+	// Credentials consumed by the bridge must not be inherited by OMP.
+	protected := map[string]bool{"OMP_TELEGRAM_BOT_TOKEN": true}
+	for _, source := range []string{raw.Telegram.Token, raw.Sub2API.APIKey} {
+		_, _ = expandTracked(source, func(name string) { protected[name] = true })
+		// The normal field expansion below reports invalid references.
+	}
 	c.Sub2API, err = prepareSub2API(raw.Sub2API)
 	if err != nil {
 		return c, err
@@ -253,7 +258,16 @@ func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 
 	progressMode, err := expand(raw.Telegram.ProgressMode)
 	if err != nil {
+		// Only the bundled optional environment setting may be absent.
+		optional := raw.Telegram.ProgressMode == "${OMP_TELEGRAM_PROGRESS_MODE}" ||
+			raw.Telegram.ProgressMode == "$OMP_TELEGRAM_PROGRESS_MODE"
+		if loadBehavior == inspectOnly && !optional {
+			return c, errors.New("telegram.progress_mode has an invalid or unset environment reference")
+		}
 		progressMode = ""
+	}
+	if loadBehavior == inspectOnly && progressMode != "" && progressMode != "off" && progressMode != "summary" && progressMode != "verbose" {
+		return c, errors.New("telegram.progress_mode is invalid")
 	}
 
 	for _, field := range []struct {
@@ -318,7 +332,13 @@ func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 	c.OMPArgsLabels = append([]string(nil), raw.OMP.ArgsLabels...)
 	c.OMPArgsPerTopic = raw.OMP.ArgsPerTopic
 	c.AutoSessionName = raw.OMP.AutoSessionName
-	mode := raw.OMP.Environment.Mode
+	// No policy means a minimal environment, not an implicit pass-through.
+	// Explicit allowlist retains its existing exact-list semantics.
+	mode := "allowlist"
+	implicitEnvironment := raw.OMP.Environment.Mode == nil
+	if !implicitEnvironment {
+		mode = *raw.OMP.Environment.Mode
+	}
 	var allow []string
 	if raw.OMP.Environment.Allow != nil {
 		allow = *raw.OMP.Environment.Allow
@@ -333,8 +353,35 @@ func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 			deny = []string{}
 		}
 	}
-	if mode == "allowlist" && allow == nil {
-		return c, errors.New("omp.environment.allow is required in allowlist mode")
+	if implicitEnvironment {
+		if allow != nil || deny != nil {
+			return c, errors.New("omp.environment.mode is required when configuring allow or deny")
+		}
+		allow = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+			"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+		// A custom bridge credential may use even an otherwise ordinary name.
+		filtered := allow[:0]
+		for _, name := range allow {
+			if !protected[name] {
+				filtered = append(filtered, name)
+			}
+		}
+		allow = filtered
+	} else if mode == "allowlist" {
+		if allow == nil {
+			return c, errors.New("omp.environment.allow is required in allowlist mode")
+		}
+		for _, name := range allow {
+			if protected[name] {
+				return c, errors.New("omp.environment.allow includes a bridge-only credential")
+			}
+		}
+	} else if mode == "denylist" {
+		// Legacy inheritance is an explicit operator choice, never the default.
+		// Mandatory bridge-key exclusions cannot be undone by an empty denylist.
+		for name := range protected {
+			deny = append(deny, name)
+		}
 	}
 	c.OMPEnvironment, err = omp.NewEnvironment(mode, allow, deny)
 	if err != nil {
@@ -591,6 +638,10 @@ func parseIdleTimeout(value, field string) (time.Duration, error) {
 
 // Expand only parsed values, once, so environment contents cannot inject TOML.
 func expand(value string) (string, error) {
+	return expandTracked(value, nil)
+}
+
+func expandTracked(value string, observe func(string)) (string, error) {
 	if !strings.Contains(value, "$") {
 		return value, nil
 	}
@@ -624,6 +675,9 @@ func expand(value string) (string, error) {
 				return "", errors.New("invalid environment reference; expected closing brace")
 			}
 			i++
+		}
+		if observe != nil {
+			observe(name)
 		}
 		replacement, ok := os.LookupEnv(name)
 		if !ok {

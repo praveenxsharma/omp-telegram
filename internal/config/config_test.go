@@ -610,30 +610,41 @@ func TestDefaultTokenDoesNotUseAnotherBotsEnvironment(t *testing.T) {
 	}
 }
 
-func TestConfiguredTelegramTokenVariableFollowsDenylist(t *testing.T) {
+func TestConfiguredBridgeCredentialsNeverInherited(t *testing.T) {
 	path, source := configFixture(t)
-	t.Setenv("TELEGRAM_BOT_TOKEN", "custom-bot-credential")
-	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "bridge-bot-credential")
-	source = setTOMLField(source, "telegram", "token", `"${TELEGRAM_BOT_TOKEN}"`)
-	c, err := loadSource(t, path, source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Token != "custom-bot-credential" {
-		t.Fatal("custom Telegram token environment reference did not expand")
-	}
-	if value, ok := c.OMPEnvironment.Lookup("TELEGRAM_BOT_TOKEN"); !ok || value != "custom-bot-credential" {
-		t.Fatal("custom Telegram token variable did not follow the denylist policy")
-	}
-	if value, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN"); !ok || value != "bridge-bot-credential" {
-		t.Fatal("unlisted conventional token variable was filtered")
-	}
-	child := omp.ChildEnv(c.OMPEnvironment)
-	if !slices.Contains(child, "TELEGRAM_BOT_TOKEN=custom-bot-credential") || !slices.Contains(child, "OMP_TELEGRAM_BOT_TOKEN=bridge-bot-credential") {
-		t.Fatal("unlisted token variables did not follow the denylist policy")
+	t.Setenv("SYNTHETIC_BOT_KEY", "fixture-bot")
+	t.Setenv("SYNTHETIC_MANAGEMENT_KEY", "fixture-management")
+	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "fixture-conventional")
+	t.Setenv("SYNTHETIC_PROVIDER_KEY", "fixture-provider")
+	source = setTOMLField(source, "telegram", "token", `"${SYNTHETIC_BOT_KEY}"`)
+	source = setTOMLField(source, "sub2api", "api_key", `"${SYNTHETIC_MANAGEMENT_KEY}"`)
+	source = setTOMLField(source, "sub2api", "base_url", `"https://example.invalid"`)
+	source = setTOMLField(source, "sub2api", "providers", `["fixture"]`)
+	source = setTOMLField(source, "sub2api", "extension", "true")
+	for _, mode := range []string{"default", "denylist", "allowlist"} {
+		t.Run(mode, func(t *testing.T) {
+			input := source
+			if mode != "default" {
+				input = setTOMLField(input, "omp.environment", "mode", strconv.Quote(mode))
+			}
+			if mode == "allowlist" {
+				input = setTOMLField(input, "omp.environment", "allow", `["SYNTHETIC_PROVIDER_KEY"]`)
+			}
+			c, err := loadSource(t, path, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"SYNTHETIC_BOT_KEY", "SYNTHETIC_MANAGEMENT_KEY", "OMP_TELEGRAM_BOT_TOKEN"} {
+				if _, ok := c.OMPEnvironment.Lookup(name); ok {
+					t.Fatal("bridge credential reached child")
+				}
+			}
+			if _, ok := c.OMPEnvironment.Lookup("SYNTHETIC_PROVIDER_KEY"); ok != (mode != "default") {
+				t.Fatal("provider opt-in incorrect")
+			}
+		})
 	}
 }
-
 func TestDeniedTelegramTokenVariableStillExpandsInBridgeConfig(t *testing.T) {
 	path, source := configFixture(t)
 	t.Setenv("CUSTOM_TELEGRAM_TOKEN", "custom-bot-credential")
@@ -1127,43 +1138,35 @@ func TestConfigurationErrorsDoNotExposePathOrExpandedValue(t *testing.T) {
 	}
 }
 
-func TestOMPEnvironmentDefaultsToDenylistWithoutImplicitDeny(t *testing.T) {
+func TestOMPEnvironmentMinimalDefaultAndExplicitLegacyOptIn(t *testing.T) {
 	path, source := configFixture(t)
-	t.Setenv("BRIDGE_TEST_PROVIDER_API_KEY", "provider-credential")
-	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "bot-credential")
-	for _, tc := range []struct {
-		name, input string
-		blocked     bool
-	}{
-		{"omitted", source, false},
-		{"explicit", setTOMLField(source, "omp.environment", "mode", `"denylist"`), false},
-		{"empty deny", setTOMLField(source, "omp.environment", "deny", `[]`), false},
-		{"other deny", setTOMLField(source, "omp.environment", "deny", `["BRIDGE_TEST_OTHER"]`), false},
-		{"named deny", setTOMLField(source, "omp.environment", "deny", `["OMP_TELEGRAM_BOT_TOKEN"]`), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, err := loadSource(t, path, tc.input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if value, ok := c.OMPEnvironment.Lookup("BRIDGE_TEST_PROVIDER_API_KEY"); !ok || value != "provider-credential" {
-				t.Fatal("denylist mode did not pass through an existing provider credential")
-			}
-			value, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN")
-			if ok == tc.blocked || (ok && value != "bot-credential") {
-				t.Fatalf("token lookup: %q, present %v; named deny %v", value, ok, tc.blocked)
-			}
-			if slices.Contains(omp.ChildEnv(c.OMPEnvironment), "OMP_TELEGRAM_BOT_TOKEN=bot-credential") == tc.blocked {
-				t.Fatal("child token visibility did not follow the configured denylist")
-			}
-			t.Setenv("BRIDGE_TEST_FUTURE", "future-credential")
-			if value, ok := c.OMPEnvironment.Lookup("BRIDGE_TEST_FUTURE"); !ok || value != "future-credential" {
-				t.Fatal("denylist did not pass through a variable set after configuration loaded")
-			}
-		})
+	t.Setenv("PATH", "/fixture")
+	t.Setenv("BRIDGE_TEST_PROVIDER_API_KEY", "fixture-provider")
+	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "fixture-bot")
+	for _, explicit := range []bool{false, true} {
+		input := source
+		if explicit {
+			input = setTOMLField(input, "omp.environment", "mode", `"denylist"`)
+		}
+		c, err := loadSource(t, path, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := c.OMPEnvironment.Lookup("PATH"); !ok || value != "/fixture" {
+			t.Fatal("runtime path lost")
+		}
+		if _, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN"); ok {
+			t.Fatal("bot variable inherited")
+		}
+		if slices.Contains(omp.ChildEnv(c.OMPEnvironment), "BRIDGE_TEST_PROVIDER_API_KEY=fixture-provider") != explicit {
+			t.Fatal("provider requires opt-in")
+		}
+		t.Setenv("BRIDGE_TEST_FUTURE", "fixture-future")
+		if _, ok := c.OMPEnvironment.Lookup("BRIDGE_TEST_FUTURE"); ok != explicit {
+			t.Fatal("future variable policy incorrect")
+		}
 	}
 }
-
 func TestOMPDenylistedEnvironmentExcludesOnlyNamedChildVariables(t *testing.T) {
 	path, source := configFixture(t)
 	t.Setenv("BRIDGE_TEST_PROVIDER_API_KEY", "provider-credential")
@@ -1229,23 +1232,15 @@ func TestOMPAllowlistedEnvironmentAllowsOnlyNamedPresentVariables(t *testing.T) 
 		t.Fatal("empty allowlist exposed a provider credential to a child process")
 	}
 }
-func TestOMPAllowlistExplicitlyPassesBotToken(t *testing.T) {
+func TestOMPAllowlistRejectsBridgeCredential(t *testing.T) {
 	path, source := configFixture(t)
-	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "bot-credential")
+	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "synthetic-secret")
 	input := setTOMLField(source, "omp.environment", "mode", `"allowlist"`)
 	input = setTOMLField(input, "omp.environment", "allow", `["OMP_TELEGRAM_BOT_TOKEN"]`)
-	c, err := loadSource(t, path, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if value, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN"); !ok || value != "bot-credential" {
-		t.Fatal("explicit token allowlist did not expose the parent token")
-	}
-	if !slices.Contains(omp.ChildEnv(c.OMPEnvironment), "OMP_TELEGRAM_BOT_TOKEN=bot-credential") {
-		t.Fatal("explicit token allowlist did not pass the token to OMP")
+	if _, err := loadSource(t, path, input); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
+		t.Fatal("unsafe allowlist not rejected with redaction")
 	}
 }
-
 func TestOMPEnvironmentRejectsInvalidPoliciesWithoutLeakingValues(t *testing.T) {
 	path, source := configFixture(t)
 	t.Setenv("BRIDGE_TEST_PROVIDER_API_KEY", "private-provider-credential")
@@ -1299,8 +1294,8 @@ func TestUnknownEnvironmentSettingsDoNotChangeChildPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			value, allowed := c.OMPEnvironment.Lookup("BRIDGE_TEST_PROVIDER_API_KEY")
-			if !allowed || value != "fixture-credential" || len(c.UnknownFields) != 1 {
+			_, allowed := c.OMPEnvironment.Lookup("BRIDGE_TEST_PROVIDER_API_KEY")
+			if allowed || len(c.UnknownFields) != 1 {
 				t.Fatalf("unknown environment setting %s changed the child policy", key)
 			}
 		}

@@ -167,15 +167,11 @@ func TestSub2apiExpansionAndSecretIsolation(t *testing.T) {
 			}
 		})
 	}
-	// Opt-in must not override a user's existing explicit environment policy.
+	// The bridge-only admin credential cannot be selected by a child allowlist.
 	input := setTOMLField(configured, "omp.environment", "mode", `"allowlist"`)
 	input = setTOMLField(input, "omp.environment", "allow", `["BRIDGE_SUB2API_KEY"]`)
-	c, err := loadSource(t, path, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if value, ok := c.OMPEnvironment.Lookup("BRIDGE_SUB2API_KEY"); !ok || value != os.Getenv("BRIDGE_SUB2API_KEY") {
-		t.Fatal("upstream opt-in rewrote the user's explicit child policy")
+	if _, err := loadSource(t, path, input); err == nil || strings.Contains(err.Error(), os.Getenv("BRIDGE_SUB2API_KEY")) {
+		t.Fatal("bridge credential was allowed or exposed")
 	}
 }
 

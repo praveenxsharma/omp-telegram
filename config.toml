@@ -76,15 +76,10 @@ migration_extension = false
 auto_session_name = false
 # Example custom preset: args = ['--config "${HOME}/.config/omp/telegram.yml" --model @default']
 
-[omp.environment]
-# deny excludes these literal parent variable names from OMP children.
-mode = "denylist"
-deny = ["OMP_TELEGRAM_BOT_TOKEN"]
-# Add other names to deny when OMP should not inherit them.
-# In allowlist mode, only named variables present in the parent are passed.
-# Do not configure allow and deny together, even if one list is empty.
-# allow = ["PATH", "HOME", "YOUR_PROVIDER_API_KEY"]
-
+# Omit [omp.environment] for the default minimal child environment.
+# Configure mode = "allowlist" plus an explicit allow list for additional
+# provider/runtime variables. Bridge-only credentials can never be listed.
+# Explicit mode = "denylist" restores legacy inheritance of other variables.
 #[sub2api]
 # Explicitly load the bundled request observer; required for an enabled source.
 # Do not combine enabled sub2api with --no-ui: headless extensions discard notify.
