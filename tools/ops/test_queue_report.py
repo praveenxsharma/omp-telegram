@@ -70,6 +70,22 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(r["queues"][queue]["states"]["failed"], 2)
         self.assertEqual(r["attention"], ["inbox.recent_uncertain", "outbox.recent_uncertain"])
 
+    def test_retained_uncertain_and_aged_inflight_on_both_schemas(self):
+        for version in (28, 29):
+            with self.subTest(version=version):
+                self.db.executescript(f"DELETE FROM inbox; DELETE FROM outbox; PRAGMA user_version={version};")
+                self.add("inbox", "submitted", 1800)
+                self.add("outbox", "sending", 1799)
+                self.add("inbox", "uncertain", 25*3600)
+                self.add("outbox", "uncertain", 25*3600)
+                r = self.report()
+                self.assertEqual(r["schema_version"], version)
+                self.assertEqual(r["queues"]["inbox"]["aged_inflight"], 1)
+                self.assertEqual(r["queues"]["outbox"]["aged_inflight"], 0)
+                self.assertEqual(r["queues"]["outbox"]["retained_uncertain"], 1)
+                self.assertEqual(r["attention"], ["inbox.aged_inflight", "inbox.older_uncertain", "outbox.older_uncertain"])
+                self.assertEqual(r["queues"]["inbox"]["recent"]["uncertain"], 0)
+
     def test_retry_timing_and_stall_boundary(self):
         self.add("outbox", "pending", 999, NOW+1)
         self.add("outbox", "pending", 999, NOW-299)
@@ -95,10 +111,10 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn(CANARY, proc.stdout + proc.stderr)
             self.assertNotIn("9938817737", proc.stdout + proc.stderr)
             self.assertEqual(proc.returncode, int("--fail-on-attention" in flags))
-        self.assertEqual(json.loads(self.run_cli("--json").stdout)["report_version"], 1)
+        self.assertEqual(json.loads(self.run_cli("--json").stdout)["report_version"], 2)
 
     def test_missing_bad_and_future_schemas_fail_without_credential_or_path_disclosure(self):
-        for version in (0, 27, 29):
+        for version in (0, 27, 30):
             self.db.execute(f"PRAGMA user_version={version}")
             proc = self.run_cli("--json")
             self.assertEqual(proc.returncode, 2)
