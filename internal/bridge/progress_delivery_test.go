@@ -265,3 +265,57 @@ WHEN OLD.id=100 AND NEW.state='done' BEGIN SELECT RAISE(ABORT,'completion reject
 		t.Fatalf("failed result commit discarded local progress: previews=%v deleted=%v", previews, f.deletedMessageIDs())
 	}
 }
+
+// Force a reader-ahead acknowledgment after the optimistic send, irrespective
+// of goroutine scheduling. The old and new presentation epochs have different
+// message IDs but the same inbox/replacement boundary.
+func TestReaderAheadLocalCompletionCleansEveryLatePreview(t *testing.T) {
+	for _, order := range []string{"old-first", "new-first"} {
+		t.Run(order, func(t *testing.T) {
+			w, fake := realtimePreviewWorker(t)
+			next := func() previewResult {
+				t.Helper()
+				allowInitialProgress(w)
+				w.flushPreview()
+				select {
+				case r := <-w.previewResult:
+					requireStoreOK(t, r.err)
+					return r
+				case <-time.After(5 * time.Second):
+					t.Fatal("no synthetic preview acknowledgment")
+					return previewResult{}
+				}
+			}
+			old := next()
+			root := w.active
+			q := queued{id: root, user: w.owner, replyTo: w.activeReplyTo, kind: queuedNativeCommand}
+			w.pendingSubmission = &pendingSubmission{q: q, held: [][]byte{[]byte(`{"type":"synthetic_noop"}`)}}
+			w.finishPromptSubmission(operationResult{kind: "native_prompt", events: w.rpcEventsConsumed + 1})
+			fresh := next()
+			if old.id == fresh.id {
+				t.Fatal("expected two independent message identities")
+			}
+			w.finishLocalCommandSubmission()
+			// Acknowledgments can arrive in either order after terminal commit.
+			if order == "new-first" {
+				w.previewFinished(fresh)
+				w.previewFinished(old)
+			} else {
+				w.previewFinished(old)
+				w.previewFinished(fresh)
+			}
+			awaitProgressDeletion(t, w, root, fresh.id)
+			awaitProgressDeletion(t, w, root, old.id)
+			waitFor(t, func() bool {
+				seen := make(map[int64]bool)
+				for _, id := range fake.deletedMessageIDs() {
+					seen[id] = true
+				}
+				return seen[fresh.id] && seen[old.id]
+			})
+			if replies := researchReplies(t, w, root); len(replies) != 0 {
+				t.Fatal("cleanup must not manufacture an assistant reply")
+			}
+		})
+	}
+}

@@ -3966,8 +3966,7 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 	}
 	w.pendingSubmission = nil
 	if pre > 0 {
-		w.abortTaskSubmission()
-		w.beginRootSubmission(q)
+		w.rebuildAcceptedSubmission(q)
 		for _, raw := range held[:pre] {
 			w.event(raw)
 		}
@@ -3993,6 +3992,20 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 	if response.AgentInvoked != nil && *response.AgentInvoked {
 		w.activeInputKind = queuedPrompt
 	}
+}
+
+// Replaying the admission boundary rebuilds actor state for the same inbox, not a
+// new task. A preview already accepted by Telegram may return its ID after this
+// point. Keep its replacement fence, but never carry IDs, buttons or cancellation
+// handles into the new presentation epoch.
+func (w *worker) rebuildAcceptedSubmission(q queued) {
+	var retirement *previewRetirement
+	if q.id != 0 && w.active == q.id {
+		retirement = w.previewRetirement
+	}
+	w.abortTaskSubmission()
+	w.beginRootSubmission(q)
+	w.previewRetirement = retirement
 }
 
 // abortTaskSubmission drops the optimistic task state created when the prompt
@@ -4038,8 +4051,7 @@ func (w *worker) acceptPendingSubmission(result operationResult) *pendingSubmiss
 		}
 	}
 	if pre > 0 {
-		w.abortTaskSubmission()
-		w.beginRootSubmission(p.q)
+		w.rebuildAcceptedSubmission(p.q)
 		for _, raw := range held[:pre] {
 			w.event(raw)
 		}
@@ -5583,7 +5595,7 @@ func (w *worker) flushPreview() {
 	id := w.previewID
 	creating := id == 0
 	retirement := w.previewRetirement
-	if creating {
+	if creating && retirement == nil {
 		retirement = &previewRetirement{}
 		w.previewRetirement = retirement
 	}
