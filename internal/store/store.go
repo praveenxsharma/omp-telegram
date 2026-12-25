@@ -19,7 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 28
+const schemaVersion = 29
 const messageCleanupBatchSize = 1000
 const pendingIDQueryBatchSize = 500
 
@@ -507,6 +507,17 @@ preset_index INTEGER NOT NULL CHECK(preset_index>=1),args_fingerprint TEXT NOT N
 			return e
 		}
 		version = 28
+	}
+	if version == 28 {
+		// Explicit UI-only receipt distinguishes authorized cleanup from a
+		// terminal task that still needs its formal delivery. Keep it until
+		// retention removes the associated inbox row. Never infer old receipts.
+		if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS progress_ui_receipts(inbox_id INTEGER PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS delete_inbox_progress_ui_receipt AFTER DELETE ON inbox
+BEGIN DELETE FROM progress_ui_receipts WHERE inbox_id=OLD.id; END;`); e != nil {
+			return e
+		}
+		version = 29
 	}
 	if e = backfillProgressChats(tx); e != nil {
 		return e
@@ -2058,6 +2069,12 @@ func (s *Store) CompleteInboxCancelledWithReplies(ctx context.Context, id, chat,
 	return err
 }
 
+// CompleteInboxWithUIReceipt commits a successful local-only task with no task reply.
+func (s *Store) CompleteInboxWithUIReceipt(ctx context.Context, id, chat, thread int64) error {
+	_, err := s.completeInboxWithReplies(ctx, id, chat, thread, InboxDone, nil, 0, "", false, nil, true)
+	return err
+}
+
 // CompleteInboxCancelledWithUIReceipt atomically retires progress when no task reply is needed.
 func (s *Store) CompleteInboxCancelledWithUIReceipt(ctx context.Context, id, chat, thread int64) error {
 	_, err := s.completeInboxWithReplies(ctx, id, chat, thread, InboxCancelled, nil, 0, "", false, nil, true)
@@ -2090,6 +2107,9 @@ func (s *Store) completeInboxWithReplies(ctx context.Context, id, chat, thread i
 		return 0, fmt.Errorf("input is not submitted")
 	}
 	if retireProgress {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO progress_ui_receipts(inbox_id) VALUES(?)", id); err != nil {
+			return 0, err
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE progress_messages SET retired=1,first_outbox_id=0,last_outbox_id=0
 WHERE inbox_id=? AND retired=0`, id)
 		if err != nil {
@@ -2338,14 +2358,40 @@ WHERE id=? AND header_editable=1 AND state='done' AND actions_pending=2`, header
 }
 
 // SetProgressMessage registers a newly created temporary message, never an edit callback.
-// Multiple previews for one inbox remain associated until each deletion is acknowledged.
+// An already committed UI-only terminal receipt also retires a late identity.
 func (s *Store) SetProgressMessage(inboxID, chatID, messageID int64) error {
-	if inboxID <= 0 || chatID == 0 || messageID <= 0 {
-		return errors.New("invalid progress message identity")
+	return s.setProgressMessage(inboxID, chatID, messageID, false, 0, 0)
+}
+
+// SetRetiredProgressMessage registers a late acknowledgment and its known
+// replacement boundary in one transaction. A failed boundary lookup cannot
+// leave a newly inserted unretired row behind.
+func (s *Store) SetRetiredProgressMessage(inboxID, chatID, messageID, firstID int64, parts int) error {
+	return s.setProgressMessage(inboxID, chatID, messageID, true, firstID, parts)
+}
+
+func (s *Store) setProgressMessage(inboxID, chatID, messageID int64, retired bool, firstID int64, parts int) error {
+	if inboxID <= 0 || chatID == 0 || messageID <= 0 || parts < 0 || (parts == 0 && firstID != 0) || (parts > 0 && firstID <= 0) {
+		return errors.New("invalid progress message identity or replacement")
 	}
-	result, err := s.DB.Exec(`INSERT INTO progress_messages(inbox_id,chat,message_id)
-SELECT id,?,? FROM inbox WHERE id=?
-ON CONFLICT(inbox_id,message_id) DO UPDATE SET chat=COALESCE(progress_messages.chat,excluded.chat)`, chatID, messageID, inboxID)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var lastID int64
+	if parts > 0 {
+		if err := tx.QueryRow("SELECT id FROM outbox WHERE inbox_id=? AND id>=? ORDER BY id LIMIT 1 OFFSET ?", inboxID, firstID, parts-1).Scan(&lastID); err != nil {
+			return err
+		}
+	}
+	result, err := tx.Exec(`INSERT INTO progress_messages(inbox_id,chat,message_id,retired,first_outbox_id,last_outbox_id)
+SELECT id,?,?,CASE WHEN EXISTS (SELECT 1 FROM progress_ui_receipts WHERE inbox_id=inbox.id) THEN 1 ELSE ? END,?,? FROM inbox WHERE id=?
+ON CONFLICT(inbox_id,message_id) DO UPDATE SET
+chat=COALESCE(progress_messages.chat,excluded.chat),
+retired=CASE WHEN progress_messages.retired=0 THEN excluded.retired ELSE progress_messages.retired END,
+first_outbox_id=CASE WHEN progress_messages.retired=0 AND excluded.retired=1 THEN excluded.first_outbox_id ELSE progress_messages.first_outbox_id END,
+last_outbox_id=CASE WHEN progress_messages.retired=0 AND excluded.retired=1 THEN excluded.last_outbox_id ELSE progress_messages.last_outbox_id END`, chatID, messageID, retired, firstID, lastID, inboxID)
 	if err != nil {
 		return err
 	}
@@ -2356,7 +2402,7 @@ ON CONFLICT(inbox_id,message_id) DO UPDATE SET chat=COALESCE(progress_messages.c
 	if changed != 1 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RetireProgressMessages freezes a preview's first replacement boundary.

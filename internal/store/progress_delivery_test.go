@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"testing"
 )
 
@@ -131,5 +133,193 @@ func TestUndeliveredReplacementRetainsVisibleProgressAcrossRestart(t *testing.T)
 				}
 			})
 		}
+	}
+}
+
+func TestUIReceiptSurvivesCloseAndLateRegistration(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		name := "success"
+		if cancelled {
+			name = "cancelled"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := Open(dir)
+			requireStoreOK(t, err)
+			requireStoreOK(t, s.Accept(10, []byte(`{"update_id":10}`)))
+			requireStoreOK(t, s.Submit(10, 0))
+			requireStoreOK(t, s.SetProgressMessage(10, 7, 77))
+			if cancelled {
+				requireStoreOK(t, s.CompleteInboxCancelledWithUIReceipt(context.Background(), 10, 7, 0))
+			} else {
+				requireStoreOK(t, s.CompleteInboxWithUIReceipt(context.Background(), 10, 7, 0))
+			}
+			requireStoreOK(t, s.Close())
+			s, err = Open(dir)
+			requireStoreOK(t, err)
+			defer s.Close()
+			requireStoreOK(t, s.SetProgressMessage(10, 7, 78))
+			messages, err := s.CompletedProgressMessages(10)
+			requireStoreOK(t, err)
+			if len(messages) != 2 || messages[0].MessageID != 77 || messages[1].MessageID != 78 {
+				t.Fatal("committed receipt lost cleanup authorization")
+			}
+			var count int
+			requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE inbox_id=10").Scan(&count))
+			if count != 0 {
+				t.Fatal("UI receipt created synthetic reply")
+			}
+			requireStoreOK(t, s.Accept(11, []byte(`{"update_id":11}`)))
+			requireStoreOK(t, s.Submit(11, 0))
+			requireStoreOK(t, s.CompleteInboxWithReplies(context.Background(), 11, 7, 0, nil))
+			requireStoreOK(t, s.SetProgressMessage(11, 7, 79))
+			messages, err = s.CompletedProgressMessages(11)
+			requireStoreOK(t, err)
+			if len(messages) != 0 {
+				t.Fatal("ordinary terminal state was mistaken for UI receipt")
+			}
+			_, err = s.DB.Exec("DELETE FROM inbox WHERE id=10")
+			requireStoreOK(t, err)
+			requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM progress_ui_receipts WHERE inbox_id=10").Scan(&count))
+			if count != 0 {
+				t.Fatal("receipt survived root deletion")
+			}
+		})
+	}
+}
+
+func TestUIReceiptFailureRollsBackTerminalState(t *testing.T) {
+	s, err := Open(t.TempDir())
+	requireStoreOK(t, err)
+	defer s.Close()
+	requireStoreOK(t, s.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, s.Submit(10, 0))
+	requireStoreOK(t, s.SetProgressMessage(10, 7, 77))
+	_, err = s.DB.Exec(`CREATE TRIGGER fail_preview_retire BEFORE UPDATE OF retired ON progress_messages BEGIN SELECT RAISE(FAIL,'fixture failure'); END`)
+	requireStoreOK(t, err)
+	if err = s.CompleteInboxWithUIReceipt(context.Background(), 10, 7, 0); err == nil {
+		t.Fatal("expected transaction failure")
+	}
+	var n int
+	requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM progress_ui_receipts").Scan(&n))
+	if n != 0 {
+		t.Fatal("receipt persisted after failed transaction")
+	}
+	var state string
+	requireStoreOK(t, s.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
+	if state != "submitted" {
+		t.Fatal("terminal state persisted without retirement")
+	}
+	m, err := s.CompletedProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(m) != 0 {
+		t.Fatal("uncommitted result authorized preview deletion")
+	}
+}
+
+func TestLateFormalPreviewRegistrationRollsBackOrRetiresAtomically(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, s.Submit(10, 0))
+	if err = s.SetRetiredProgressMessage(10, 7, 77, 42, 1); err == nil {
+		t.Fatal("missing replacement accepted")
+	}
+	m, err := s.ProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(m) != 0 {
+		t.Fatal("failed registration left a partial row")
+	}
+	requireStoreOK(t, s.CompleteInboxWithReplies(context.Background(), 10, 7, 0, []string{"fixture reply"}))
+	out, err := s.NextOutput()
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.SetRetiredProgressMessage(10, 7, 78, out.ID, 1))
+	requireStoreOK(t, s.Close())
+	s, err = Open(dir)
+	requireStoreOK(t, err)
+	defer s.Close()
+	m, err = s.CompletedProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(m) != 0 {
+		t.Fatal("preview eligible before replacement delivered")
+	}
+	requireStoreOK(t, s.MarkOutput(out.ID, "sending"))
+	requireStoreOK(t, s.MarkOutput(out.ID, "done"))
+	m, err = s.CompletedProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(m) != 1 || m[0].MessageID != 78 {
+		t.Fatal("retirement boundary lost across restart")
+	}
+}
+
+func TestV28UpgradeDoesNotInferUIReceiptFromTerminalState(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, s.Submit(10, 0))
+	requireStoreOK(t, s.SetProgressMessage(10, 7, 77))
+	requireStoreOK(t, s.CompleteInboxWithReplies(context.Background(), 10, 7, 0, nil))
+	_, err = s.DB.Exec(`DROP TRIGGER delete_inbox_progress_ui_receipt; DROP TABLE progress_ui_receipts; PRAGMA user_version=28`)
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Close())
+	s, err = Open(dir)
+	requireStoreOK(t, err)
+	defer s.Close()
+	var version int
+	requireStoreOK(t, s.DB.QueryRow("PRAGMA user_version").Scan(&version))
+	if version != 29 {
+		t.Fatal("expected schema 29")
+	}
+	pending, err := s.CompletedProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(pending) != 0 {
+		t.Fatal("migration guessed an unknown historical UI receipt")
+	}
+	requireStoreOK(t, s.Accept(11, []byte(`{"update_id":11}`)))
+	requireStoreOK(t, s.Submit(11, 0))
+	requireStoreOK(t, s.CompleteInboxWithUIReceipt(context.Background(), 11, 7, 0))
+	requireStoreOK(t, s.SetProgressMessage(11, 7, 78))
+	pending, err = s.CompletedProgressMessages(11)
+	requireStoreOK(t, err)
+	if len(pending) != 1 || pending[0].MessageID != 78 {
+		t.Fatal("migrated store lost receipt")
+	}
+}
+
+// Exit an isolated store fixture immediately after terminal commit, deliberately
+// bypassing Close and defer. Reopening must reconstruct cleanup authorization.
+func TestUIReceiptSurvivesAbruptProcessExit(t *testing.T) {
+	const key = "OMP_SYNTHETIC_UI_RECEIPT_CRASH_DIR"
+	if dir := os.Getenv(key); dir != "" {
+		s, err := Open(dir)
+		requireStoreOK(t, err)
+		requireStoreOK(t, s.Accept(10, []byte(`{"update_id":10}`)))
+		requireStoreOK(t, s.Submit(10, 0))
+		requireStoreOK(t, s.SetProgressMessage(10, 7, 77))
+		requireStoreOK(t, s.CompleteInboxWithUIReceipt(context.Background(), 10, 7, 0))
+		os.Exit(17)
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestUIReceiptSurvivesAbruptProcessExit$")
+	cmd.Env = []string{key + "=" + dir}
+	output, err := cmd.CombinedOutput()
+	if failure, ok := err.(*exec.ExitError); !ok || failure.ExitCode() != 17 {
+		t.Fatalf("fixture did not reach abrupt-exit boundary: %v %s", err, output)
+	}
+	s, err := Open(dir)
+	requireStoreOK(t, err)
+	defer s.Close()
+	requireStoreOK(t, s.SetProgressMessage(10, 7, 78))
+	pending, err := s.CompletedProgressMessages(10)
+	requireStoreOK(t, err)
+	if len(pending) != 2 || pending[0].MessageID != 77 || pending[1].MessageID != 78 {
+		t.Fatal("abrupt process exit lost authorized progress cleanup")
+	}
+	var count int
+	requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox").Scan(&count))
+	if count != 0 {
+		t.Fatal("recovery replayed or manufactured reply")
 	}
 }

@@ -4492,7 +4492,23 @@ func (w *worker) finishResult(localOnly bool) {
 		} else if target == 0 {
 			header = ""
 		}
-		target, err := w.completeAssistantResult(taskID, target, header, parts, truncated, hasBody)
+		uiOnly := localOnly && !w.hasAssistantBody() && target == 0 && len(parts) == 0
+		retirement := w.previewRetirement
+		var err error
+		if uiOnly {
+			if retirement != nil {
+				retirement.mu.Lock()
+			}
+			err = w.b.db.CompleteInboxWithUIReceipt(w.ctx, taskID, w.key.chat, w.key.thread)
+			if retirement != nil {
+				if err == nil {
+					retirement.retired, retirement.firstID, retirement.parts = true, 0, 0
+				}
+				retirement.mu.Unlock()
+			}
+		} else {
+			target, err = w.completeAssistantResult(taskID, target, header, parts, truncated, hasBody)
+		}
 		if err != nil {
 			if w.ctx.Err() == nil {
 				w.b.storeLog.Error("final result commit failed", "event", "final_commit_failed")
@@ -4504,7 +4520,9 @@ func (w *worker) finishResult(localOnly bool) {
 		if !localOnly && w.activeInputKind == queuedPrompt && !w.research.root && w.b.cfg.AutoSessionName && w.binding.AutoSessionNamePending {
 			w.autoSessionNameReady = true
 		}
-		if localOnly && !w.hasAssistantBody() {
+		if uiOnly {
+			w.rotatePreview(0)
+		} else if localOnly && !w.hasAssistantBody() {
 			if !w.retirePreview(0, 0, 0) {
 				return
 			}
@@ -5479,16 +5497,21 @@ func (w *worker) recordProgressMessage(result previewResult) {
 		retirement.mu.Lock()
 		defer retirement.mu.Unlock()
 	}
-	if err := w.b.db.SetProgressMessage(result.taskID, w.key.chat, result.id); err != nil {
+	var err error
+	if retirement != nil && retirement.retired {
+		err = w.b.db.SetRetiredProgressMessage(result.taskID, w.key.chat, result.id, retirement.firstID, retirement.parts)
+	} else {
+		err = w.b.db.SetProgressMessage(result.taskID, w.key.chat, result.id)
+	}
+	if err != nil {
 		w.b.storeLog.Error("progress message association failed", "event", "progress_message_write_failed", "inbox_id", result.taskID, "message_id", result.id)
-		w.deleteOrphanProgressMessage(result.id)
+		// A failed replacement-boundary commit is not deletion authorization.
+		// Preserve the visible message for manual recovery in that case.
+		if retirement == nil || !retirement.retired {
+			w.deleteOrphanProgressMessage(result.id)
+		}
 		w.b.fail(err)
 		return
-	}
-	if retirement != nil && retirement.retired {
-		if err := w.b.db.RetireProgressMessages(result.taskID, result.id, retirement.firstID, retirement.parts); err != nil {
-			w.b.fail(err)
-		}
 	}
 }
 
