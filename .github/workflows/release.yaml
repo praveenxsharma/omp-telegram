@@ -3,7 +3,7 @@ name: release
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, Codex]
   workflow_dispatch:
 
 permissions:
@@ -72,6 +72,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.prepare.outputs.target }}
+          persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
@@ -94,6 +95,10 @@ jobs:
             printf 'Files need gofmt:\n%s\n' "$unformatted"
             exit 1
           fi
+
+      - name: Offline operator tests
+        if: matrix.arch == 'amd64' && matrix.shard == 0
+        run: python3 -B -m unittest discover -s tools/ops -v
 
       - name: Check dependencies
         if: matrix.arch == 'amd64' && matrix.shard == 0
@@ -143,6 +148,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.prepare.outputs.target }}
+          persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
@@ -170,11 +176,11 @@ jobs:
         if: always() && (needs.build.result != 'success' || needs.race.result != 'success')
         run: exit 1
 
-  # Same-repository pull requests intentionally publish the moving "dev-latest" prerelease
-  # so contributors can test the exact PR build; fork pull requests remain build-only below.
+  # Review branches (including Codex) and every pull request are build/test only.
+  # Publishing requires a main ref and an explicit main push or manual dispatch.
   release:
     needs: [prepare, build, race]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     concurrency:
       group: release-publish
