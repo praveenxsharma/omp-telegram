@@ -417,9 +417,14 @@ func TestPhotoAlbumAggregatesIntoOneTask(t *testing.T) {
 		if message["message_id"] != nil {
 			continue
 		}
-		if text, ok := message["text"].(string); ok && strings.Contains(text, "\n\nanswer: ") {
-			_, body, _ := strings.Cut(text, "\n")
-			answers = append(answers, strings.TrimLeft(body, "\n"))
+		text, _ := message["text"].(string)
+		// Final bodies can be sent before status enrichment. A later header edit
+		// does not create another assistant message or change delivery order.
+		if boundary := strings.Index(text, "\n\nanswer: "); !strings.HasPrefix(text, "answer: ") && boundary >= 0 {
+			text = text[boundary+2:]
+		}
+		if strings.HasPrefix(text, "answer: ") {
+			answers = append(answers, text)
 		}
 	}
 	f.mu.Unlock()
