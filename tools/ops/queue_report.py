@@ -2,6 +2,7 @@
 """Offline, aggregate-only diagnostics for an omp-telegram store. Python 3.10+."""
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -70,6 +71,8 @@ def queue_metrics(db, table, now, window, stall):
 
 def inspect(path, *, now=None, recent_hours=24, stall_seconds=300, timeout=5):
     now = int(time.time()) if now is None else now
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        raise ReportError("SQLite 3.37 or newer is required; check the SQLite linked to Python.")
     end = time.monotonic() + timeout
     try:
         if not stat.S_ISREG(path.stat().st_mode):
@@ -92,8 +95,22 @@ def inspect(path, *, now=None, recent_hours=24, stall_seconds=300, timeout=5):
             db.set_authorizer(permit)
             queues = {table: queue_metrics(db, table, now, recent_hours*3600, stall_seconds)
                       for table in STATES}
-    except (sqlite3.Error, OSError, ValueError):
-        raise ReportError("Cannot inspect store: check file, schema, permissions, lock or time budget.") from None
+    except FileNotFoundError:
+        raise ReportError("File not found. Use the local omp-telegram.db from storage.data_dir.") from None
+    except PermissionError:
+        raise ReportError("Access denied. Use the service account or an authorized read-only copy.") from None
+    except sqlite3.Error as err:
+        # Python 3.11+ provides SQLite codes; older Python safely falls back.
+        code = (getattr(err, "sqlite_errorcode", 0) or 0) & 0xff
+        if code in (5, 6, 9):  # SQLITE_BUSY, SQLITE_LOCKED, SQLITE_INTERRUPT
+            raise ReportError("Store busy or work budget exhausted. Retry later or increase --timeout.") from None
+        if code in (11, 26):  # SQLITE_CORRUPT, SQLITE_NOTADB
+            raise ReportError("Not a readable SQLite store. Check the file or inspect a verified backup.") from None
+        if code == 14:  # SQLITE_CANTOPEN
+            raise ReportError("Cannot open store. Check authorized read access and matching WAL sidecars.") from None
+        raise ReportError("Cannot inspect store. Verify the queue schema and local file access.") from None
+    except (OSError, ValueError):
+        raise ReportError("Cannot inspect store. Verify the local file and access permissions.") from None
 
     flags = []
     for table, metrics in queues.items():
@@ -110,17 +127,33 @@ def inspect(path, *, now=None, recent_hours=24, stall_seconds=300, timeout=5):
 
 
 def render(report):
-    print(f"Queue snapshot | schema {report['schema_version']} | Unix {report['sampled_at_unix']}")
-    for table, metrics in report["queues"].items():
-        states = "  ".join(f"{k}={v}" for k, v in metrics["states"].items() if v)
-        print(f"{table:6}  {states or 'empty'}")
+    stamp = datetime.fromtimestamp(report["sampled_at_unix"], timezone.utc)
+    print(f"Queue snapshot | {stamp:%Y-%m-%d %H:%M:%S} UTC | schema {report['schema_version']}")
+    print("Review needed." if report["attention"] else "No attention flags in this snapshot.")
+    print(f"Recent window: {report['recent_hours']}h. Pending threshold: {report['stall_seconds']}s.")
+    for table, label in (("inbox", "Inbox: received work"), ("outbox", "Outbox: deliveries")):
+        metrics = report["queues"][table]
+        states = ", ".join(f"{k}: {v}" for k, v in metrics["states"].items() if v)
+        print(f"\n{label}")
+        print(f"  Retained states: {states or 'empty'}")
         recent = metrics["recent"]
-        line = (f"        last {report['recent_hours']}h: failed={recent['failed']} "
-                f"uncertain={recent['uncertain']} | overdue pending={metrics['overdue_pending']}")
+        print(f"  Recently failed: {recent['failed']}. Recently uncertain: {recent['uncertain']}.")
+        print(f"  Overdue pending: {metrics['overdue_pending']}.")
         if table == "outbox":
-            line += f" | scheduled pending={metrics['scheduled_pending']}"
-        print(line)
-    print("Attention: " + (", ".join(report["attention"]) or "none in this snapshot"))
+            print(f"  Waiting for a scheduled retry: {metrics['scheduled_pending']}.")
+    kinds = {flag.split(".", 1)[1] for flag in report["attention"]}
+    steps = {
+        "recent_uncertain": "Check the conversation and workspace before resending an uncertain task; it may already have run.",
+        "recent_failed": "Review the service logs around the failure before retrying.",
+        "overdue_pending": "Check that the service is running and whether earlier work is still blocking the queue.",
+        "unrecognized_state": "Confirm that this tool matches the store schema; do not edit state rows.",
+    }
+    if kinds:
+        print("\nNext steps:")
+        for kind, step in steps.items():
+            if kind in kinds:
+                print(f"  - {step}")
+    print("\nCounts alone do not verify service health or Telegram delivery.")
 
 
 def bounded(maximum):
@@ -135,13 +168,18 @@ def bounded(maximum):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit codes: 0 report available; 1 attention with --fail-on-attention; 2 no report.",
+    )
     p.add_argument("database", type=Path, help="explicit path to the local omp-telegram.db")
     p.add_argument("--json", action="store_true", help="emit a stable machine-readable snapshot")
-    p.add_argument("--recent-hours", type=bounded(8760), default=24, metavar="HOURS")
-    p.add_argument("--stall-seconds", type=bounded(604800), default=300, metavar="SECONDS")
+    p.add_argument("--recent-hours", type=bounded(8760), default=24, metavar="HOURS",
+                   help="look back this far for failures and uncertain outcomes (default: %(default)s)")
+    p.add_argument("--stall-seconds", type=bounded(604800), default=300, metavar="SECONDS",
+                   help="flag eligible pending work after this delay (default: %(default)s)")
     p.add_argument("--timeout", type=bounded(60), default=5, metavar="SECONDS",
-                   help="limits SQLite lock waits and query work (default: 5)")
+                   help="limits SQLite lock waits and query work (default: %(default)s)")
     p.add_argument("--fail-on-attention", action="store_true", help="exit 1 if a rule is triggered")
     args = p.parse_args(argv)
     try:

@@ -1,5 +1,6 @@
 """Synthetic regression tests. Never reads a real Telegram store or starts the daemon."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
@@ -161,6 +162,44 @@ class ReportTests(unittest.TestCase):
         with patch.object(qr.time, "monotonic", side_effect=[0] + [99]*20000):
             with self.assertRaises(qr.ReportError):
                 qr.inspect(self.path, now=NOW, timeout=1)
+
+    def test_plain_text_guides_action_without_leaking_data(self):
+        self.add("inbox", "uncertain")
+        self.add("outbox", "uncertain")
+        self.add("inbox", CANARY)
+        out = StringIO()
+        with redirect_stdout(out):
+            qr.render(self.report())
+        body = out.getvalue()
+        self.assertIn("2023-11-14 22:13:20 UTC", body)
+        self.assertIn("Review needed.", body)
+        self.assertIn("Inbox: received work", body)
+        self.assertIn("Outbox: deliveries", body)
+        self.assertEqual(body.count("before resending an uncertain task"), 1)
+        self.assertNotIn("service logs around the failure", body)
+        self.assertNotIn(CANARY, body)
+        self.assertNotIn("\x1b", body)
+
+    def test_empty_report_and_help_explain_limits(self):
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No attention flags in this snapshot.", proc.stdout)
+        self.assertIn("Counts alone do not verify", proc.stdout)
+        self.assertNotIn("Next steps:", proc.stdout)
+        self.assertIn("Exit codes", self.run_cli("--help").stdout)
+
+    def test_access_errors_are_actionable_and_do_not_disclose_paths(self):
+        missing = Path(self.temp.name, "absent-" + CANARY)
+        with self.assertRaisesRegex(qr.ReportError, "File not found"):
+            qr.inspect(missing)
+        with patch.object(Path, "stat", side_effect=PermissionError(CANARY)):
+            with self.assertRaises(qr.ReportError) as denied:
+                qr.inspect(missing)
+            self.assertIn("Access denied", str(denied.exception))
+            self.assertNotIn(CANARY, str(denied.exception))
+        with patch.object(sqlite3, "sqlite_version_info", (3, 36, 0)):
+            with self.assertRaisesRegex(qr.ReportError, "SQLite 3.37"):
+                qr.inspect(self.path)
 
     def test_cli_threshold_validation(self):
         for opt, value in (("--recent-hours", "0"), ("--timeout", "61"), ("--stall-seconds", "-1")):

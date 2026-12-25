@@ -9,6 +9,8 @@ Run from the source checkout. No step below needs Telegram credentials, a real c
 | Does a slow preview still disappear after local completion? | `just test -run '^TestReaderAheadLocalCompletionCleansEveryLatePreview$' -count=12` | Delivery from a real Telegram client. The transport is synthetic. |
 | Does the direct worker receive its parent's death signal? | On Linux, `just test -run '^TestParentDeathSignalsDirectChild$' -count=5` exercises both RPC and ACP. | Containment of a complete descendant tree. The service does not promise that. |
 
+The plain-text report uses UTC, counts and short next steps without color or terminal controls. Use `--json` for automation; field names and exit codes do not depend on the display. A clean snapshot is not a connectivity test.
+
 ## Implementation decisions
 
 - **Database reads.** The [SQLite URI documentation](https://sqlite.org/uri.html) distinguishes read-only access from immutable mode. The report uses `mode=ro`, not `immutable=1`: an active [WAL database](https://sqlite.org/wal.html) changes. A single [read transaction](https://sqlite.org/isolation.html) spans both queues. The [Python SQLite authorizer](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.set_authorizer) restricts report queries to state/timing columns. The reader never selects payloads, chat IDs, or paths. Schema 28 only. Aggregate figures still disclose volumes and should be shared deliberately.
