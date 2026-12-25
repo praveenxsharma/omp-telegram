@@ -67,10 +67,7 @@ allowed_users = ["${OMP_TELEGRAM_ALLOWED_USERS}"]
 allowed_chats = ["${OMP_TELEGRAM_ALLOWED_CHATS}"]
 progress_mode = "${OMP_TELEGRAM_PROGRESS_MODE}"
 
-# Keep the bot token out of OMP's inherited environment.
-[omp.environment]
-mode = "denylist"
-deny = ["OMP_TELEGRAM_BOT_TOKEN"]
+# Omit the environment table for minimal child inheritance.
 ```
 
 ### Configuration files and environment variables
@@ -110,7 +107,7 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `omp.auto_session_name` | Opt in to one native `/rename` attempt for newly created sessions. Default: `false`; may incur extra model calls and cost. See below. |
 | `[sub2api]` | Optional bridge-only upstream quota: `base_url`, `api_key`, and exact OMP `providers`. All empty disables; partial configuration fails. See [sub2api upstream quota](#sub2api-upstream-quota). |
 | `sub2api.extension` | Enable the bundled sub2api quota Extension for all argument presets. Default: `false`; required when the quota source is enabled. |
-| `[omp.environment]` | Optional child environment policy. Default `mode = "denylist"` passes all present and future service variables except names explicitly listed in `deny`. The bundled `config.toml` sets `deny = ["OMP_TELEGRAM_BOT_TOKEN"]`. `mode = "allowlist"` passes only listed, present variables. |
+| `[omp.environment]` | When omitted, passes only ordinary runtime variables (PATH, HOME, locale and related non-credential settings). Explicit `allowlist` selects exact names. Explicit `denylist` restores legacy inheritance except protected bridge credentials. |
 | `storage.data_dir` | Database, lock, incoming/outgoing attachment storage, and generated bridge Extension cache. Default: the executable directory. |
 | `storage.workspace_root` | Base directory for `/new <name>`. Defaults to optional `OMP_TELEGRAM_WORKSPACE_ROOT`, then `workspace/` beside the executable. |
 | `storage.database_retention_days` | Retention period for terminal bridge messages and eligible attachment caches. Default: `90` days; `0` disables automatic retention cleanup. Workspaces, OMP session data, and saved conversation bindings are not removed. See [Data and Retention](#data-and-retention). |
@@ -135,7 +132,7 @@ Do not include `--no-tools` in any `omp.args` preset when `omp.migration_extensi
 
 Set `omp.args_per_topic = true` and restart the service to keep a preset per conversation. The last saved `/args` choice also becomes the global default. A conversation without a saved choice inherits the default used for its first successful session start. Existing bindings without a saved choice inherit the default at service startup. Later switches in other conversations do not change a saved choice, even across `/close`, `/new`, or `/resume`. Turning the option off makes every conversation use the global choice without overwriting saved conversation choices. Re-enabling it restores choices that are still valid. Changing preset arguments invalidates old choices and resets the global default to preset 1; existing bindings without a valid choice inherit that default when per-topic mode is enabled. Changing labels alone does not reset choices.
 
-To explicitly restrict OMP children, replace the existing `[omp.environment]` table with the following. Do not configure `allow` and `deny` together, even if one list is empty.
+The default is a minimal runtime environment. If OMP authenticates through a provider-specific environment variable or needs extra runtime settings, explicitly list every required variable:
 
 ```toml
 [omp.environment]
@@ -143,17 +140,7 @@ mode = "allowlist"
 allow = ["PATH", "HOME", "YOUR_PROVIDER_API_KEY"]
 ```
 
-`allow` lists existing service variables OMP needs, including provider credentials and runtime variables such as `PATH`. An incomplete list can prevent OMP from working. This limits inherited environment, not filesystem or same-user process access.
-
-To exclude specific variables while passing the rest:
-
-```toml
-[omp.environment]
-mode = "denylist"
-deny = ["OMP_TELEGRAM_BOT_TOKEN", "SOME_API_KEY"]
-```
-
-`deny` lists literal variable names excluded from OMP children; bridge-side TOML `${VAR}` expansion still works. Add a custom Telegram token variable here if OMP should not inherit it.
+Upgrade note: an existing deployment without an explicit policy may need to opt in to provider variables and proxies. For temporary legacy compatibility, set `mode = "denylist"` and list additionally excluded names in `deny`; all other variables are inherited, including future ones. Specify mode whenever using either list. The conventional bot-token variable and names referenced by `telegram.token` or `sub2api.api_key` are always bridge-only. An allowlist containing one of those names is rejected. Keep duplicate credential aliases and literal secrets out of the service environment and child arguments. This is not a filesystem/process sandbox.
 
 After changing configuration or its environment, restart the service. For background operation, use a process manager and explicitly provide the environment and a `PATH` containing both omp and its runtime.
 
@@ -618,11 +605,11 @@ Bridge data is stored in `<storage.data_dir>/omp-telegram.db`, including accepte
 
 Before upgrading, stop the service and back up the data directory, workspaces, and OMP's own session storage. The bridge database alone is not a complete backup of OMP conversations.
 
-Startup upgrades the Bridge database to schema 28 even if `omp.args_per_topic` is disabled. To roll back to a binary that only supports schema 27, stop the service, save a separate copy of the post-upgrade data, and restore the database and its attachment spool from the same pre-upgrade backup. Replacing the binary alone is not enough. Before restarting, compare the restored pending inbox controls and pending outbox deliveries with post-upgrade activity: an already executed control can run again and an already sent reply can be sent again. Work queued after the backup is missing from the restored database. Rollback does not undo Telegram deliveries or restore native sessions that were moved or deleted; reconcile changed session paths before restarting.
+Startup upgrades the Bridge database to schema 29 even if `omp.args_per_topic` is disabled. To roll back to a binary that only supports schema 28, stop the service, save a separate copy of the post-upgrade data, and restore the database and its attachment spool from the same pre-upgrade backup. Replacing the binary alone is not enough. Before restarting, compare the restored pending inbox controls and pending outbox deliveries with post-upgrade activity: an already executed control can run again and an already sent reply can be sent again. Work queued after the backup is missing from the restored database. Rollback does not undo Telegram deliveries or restore native sessions that were moved or deleted; reconcile changed session paths before restarting.
 
 An upgrade that changes the cached path of an enabled bundled extension can invalidate saved presets even if `omp.args` is unchanged. Record the intended topic choices and global default before upgrading. To restore individual topic choices, first enable `omp.args_per_topic` and restart the service; in global mode `/args` changes only the global choice. Use `/args` without a number to inspect the effective preset without starting OMP. Apply `/args <number>` only where the choice needs restoring: on an open binding, applying a preset can restart OMP and select its `default` model role. Each save also changes the global default, so make the intended default the last saved choice, in a conversation where that choice is appropriate.
 
-Authorize trusted users only. The service runs with the filesystem permissions and environment of its OS user, and group members may see prompts and replies even when they cannot control the bot. Keep the bot token private.
+Authorize trusted users only. The service runs with the filesystem permissions and environment of its OS user, and group members may see prompts and replies even when they cannot control the bot. Keep the bot token private. Run with dedicated unprivileged service accounts and workload containment that stops the service process group/cgroup; do not share credentials, sessions, or workspaces between trust domains. Enable verbose progress only for trusted, non-sensitive conversations. Environment filtering is not a sandbox; verify file permissions and containment with benign fixtures before production.
 
 ### Offline queue report
 
@@ -633,9 +620,9 @@ python3 tools/ops/queue_report.py /path/to/omp-telegram.db
 python3 tools/ops/queue_report.py /path/to/omp-telegram.db --json --fail-on-attention
 ```
 
-The report shows state counts, recent failures and uncertain items (24 hours by default), and pending work overdue by at least 300 seconds. Future retries are counted separately; an already running prompt is not treated as stuck. Override with `--recent-hours`, `--stall-seconds` and `--timeout`. The report never selects messages, identifiers or paths. Review aggregate counts before sharing. No records are acknowledged, replayed or changed.
+The report shows state counts, recent failures and uncertainty, retained older uncertain records, overdue pending work and aged submitted/sending records. Use `--recent-hours`, `--stall-seconds`, `--inflight-seconds` (default 1800), and `--timeout`. Aged work requires review, not automatic retry. No payloads, identifiers or paths are selected and no records are changed.
 
-Exit 0 means the report ran; with `--fail-on-attention`, exit 1 flags recent failures/uncertainty, overdue pending items or unrecognized states. Exit 2 means no report is available. Counts describe retained records, not daemon liveness or confirmed Telegram delivery. Check the running service and investigate before resending uncertain work. Schema 28 is supported; for a live WAL store, leave the database and its WAL/SHM sidecars together on the same local filesystem.
+Exit 0 means the report ran; with `--fail-on-attention`, exit 1 flags recent failures/uncertainty, older retained uncertainty, overdue pending or aged in-flight work, and unrecognized states. Exit 2 means no report. JSON report version 2 supports both schema 28 and 29. Aged in-flight records are not a heartbeat or proof of failure. Check the service, conversation and workspace before resending uncertain work. Keep a live WAL database and its WAL/SHM sidecars together on the local filesystem.
 
 ## Logging
 

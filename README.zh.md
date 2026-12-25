@@ -67,10 +67,7 @@ allowed_users = ["${OMP_TELEGRAM_ALLOWED_USERS}"]
 allowed_chats = ["${OMP_TELEGRAM_ALLOWED_CHATS}"]
 progress_mode = "${OMP_TELEGRAM_PROGRESS_MODE}"
 
-# Keep the bot token out of OMP's inherited environment.
-[omp.environment]
-mode = "denylist"
-deny = ["OMP_TELEGRAM_BOT_TOKEN"]
+# 省略环境策略 table 即使用最小子进程环境.
 ```
 
 ### 配置文件和环境变量
@@ -110,7 +107,7 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `omp.auto_session_name` | 显式启用新建 session 的一次原生 `/rename` 尝试. 默认 `false`; 可能产生额外模型调用与费用. 见下文. |
 | `[sub2api]` | 可选的 bridge 专用上游额度: `base_url`, `api_key` 和精确 OMP `providers`. 全空关闭, 部分配置报错. 见 [sub2api 上游额度](#sub2api-上游额度). |
 | `sub2api.extension` | 为所有参数预设启用内嵌 sub2api 额度 Extension. 默认 `false`; 启用额度源时必须显式设为 `true`. |
-| `[omp.environment]` | 可选的子进程环境策略. 默认 `mode = "denylist"` 会传递当前及未来新增的服务环境变量, 只排除显式列入 `deny` 的名称. 随附的 `config.toml` 设置了 `deny = ["OMP_TELEGRAM_BOT_TOKEN"]`. `mode = "allowlist"` 只传递列出且已存在的变量. |
+| `[omp.environment]` | 省略时仅传递 PATH, HOME, locale 等普通运行时变量. 显式 `allowlist` 选择确切名称. 显式 `denylist` 恢复旧继承方式, 但不传递 bridge 专用凭据. |
 | `storage.data_dir` | 数据库, lock, 输入/输出附件及 bridge 生成的 Extension 缓存目录. 默认是二进制所在目录. |
 | `storage.workspace_root` | `/new <名称>` 使用的根目录. 默认读取可选的 `OMP_TELEGRAM_WORKSPACE_ROOT`, 再回退到二进制旁的 `workspace/`. |
 | `storage.database_retention_days` | Bridge 终态消息和符合清理条件的附件缓存的保留期. 默认 `90` 天; `0` 关闭按保留期执行的自动清理. 不删除 workspace, OMP session 数据或已保存的对话 binding. 见[数据与保留](#数据与保留). |
@@ -135,7 +132,7 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 
 设为 `omp.args_per_topic = true` 并重启服务后, 每个对话独立保存预设. 最后一次成功保存的 `/args` 同时成为全局默认. 尚未保存选择的对话继承首次成功启动会话时实际使用的默认预设. 启动服务时, 已有绑定但尚未保存选择的对话也会继承全局默认. 其他对话之后再切换, 不会改变已保存的选择; `/close`, `/new` 和 `/resume` 也不清除它. 关闭此选项后, 所有对话重新共用全局选择, 但不会覆盖已保存的对话预设. 重新启用后恢复仍有效的选择. 修改预设参数会使旧选择失效, 并将全局默认重置为预设 1; 启用对话级模式时, 没有有效选择的已有绑定继承该默认值. 仅修改标签不会重置选择.
 
-要显式限制 OMP 子进程, 用下面的内容替换已有 `[omp.environment]` table. 不要同时配置 `allow` 和 `deny`, 即使其中一个列表为空.
+默认仅向 OMP 传递最小运行时环境. 若通过 provider 环境变量认证或需要额外运行设置, 请显式列出所有必需变量:
 
 ```toml
 [omp.environment]
@@ -143,17 +140,7 @@ mode = "allowlist"
 allow = ["PATH", "HOME", "YOUR_PROVIDER_API_KEY"]
 ```
 
-`allow` 列出 OMP 所需的已存在环境变量, 包括 provider 凭据和 `PATH` 等运行时变量. 名单不完整可能导致 OMP 无法运行. 这只限制环境变量继承, 不限制文件系统或同用户进程访问.
-
-若只需排除部分变量, 其余变量保持传递:
-
-```toml
-[omp.environment]
-mode = "denylist"
-deny = ["OMP_TELEGRAM_BOT_TOKEN", "SOME_API_KEY"]
-```
-
-`deny` 列出不传给 OMP 子进程的字面变量名; bridge 侧的 TOML `${VAR}` 仍会展开. 如果使用自定义 Telegram token 变量名且不希望 OMP 继承, 将其加入这里.
+升级注意: 原先没有显式策略的部署可能需要添加 provider 或代理变量. 临时兼容旧模式可设 `mode = "denylist"` 并用 `deny` 排除额外名称; 其余当前和未来变量仍继承. 配置任一列表必须指定 mode. 默认 bot token 及 `telegram.token` 或 `sub2api.api_key` 引用的变量名始终仅供 bridge 使用, allowlist 中包含这些名称会拒绝. 不要在服务环境或子进程参数存放重复秘密值或凭据别名. 此功能不是文件或进程 sandbox.
 
 修改配置或环境变量后需重启服务. 后台运行时请使用进程管理器, 明确提供环境变量, 并确保 `PATH` 同时包含 omp 及其运行时.
 
@@ -617,7 +604,7 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 
 升级前先停止服务, 备份数据目录, workspace 及 OMP 自己的 session 存储. 只备份 bridge 数据库不等于完整备份 OMP 对话.
 
-即使不启用 `omp.args_per_topic`, 启动也会把 Bridge 数据库升级到 schema 28. 回滚到仅支持 schema 27 的二进制时, 先停止服务并另存升级后的数据, 再从同一份升级前备份恢复数据库和附件暂存目录. 只换回旧二进制不够. 恢复服务前, 将恢复出的 inbox 待处理控制命令和 outbox 待投递回复与升级后的活动记录核对: 已执行的控制命令可能再次执行, 已发送的回复也可能再次发送. 备份后入队的工作不在恢复后的数据库中. 回滚不会撤销 Telegram 投递, 也不会恢复已移动或删除的原生会话; 重启前还需核对已变化的会话路径.
+即使不启用 `omp.args_per_topic`, 启动也会把 Bridge 数据库升级到 schema 29. 回滚到仅支持 schema 28 的二进制时, 先停止服务并另存升级后的数据, 再从同一份升级前备份恢复数据库和附件暂存目录. 只换回旧二进制不够. 恢复服务前, 将恢复出的 inbox 待处理控制命令和 outbox 待投递回复与升级后的活动记录核对: 已执行的控制命令可能再次执行, 已发送的回复也可能再次发送. 备份后入队的工作不在恢复后的数据库中. 回滚不会撤销 Telegram 投递, 也不会恢复已移动或删除的原生会话; 重启前还需核对已变化的会话路径.
 
 如果升级改变了已启用的内嵌扩展缓存路径, 即使 `omp.args` 不变, 已保存的预设也可能失效. 升级前记录各话题预设和预期的全局默认预设. 恢复各话题的选择前, 先启用 `omp.args_per_topic` 并重启服务; 全局模式下 `/args` 只修改全局选择. 先用不带编号的 `/args` 查看当前生效预设, 这不会启动 OMP. 仅在确实需要恢复选择时使用 `/args <编号>`: 对于仍开启的绑定, 应用预设可能启动或重启 OMP, 并选择其 `default` 模型角色. 每次保存也会更新全局默认, 因此最后应在适合使用默认预设的对话中保存预期的默认选择.
 
@@ -632,9 +619,9 @@ python3 tools/ops/queue_report.py /path/to/omp-telegram.db
 python3 tools/ops/queue_report.py /path/to/omp-telegram.db --json --fail-on-attention
 ```
 
-报告显示各状态的条数, 最近的失败和结果不确定项 (默认 24 小时), 以及逾期至少 300 秒的待处理项. 尚未到重试时间的发送单独统计, 正在运行的任务不会被认定为卡住. 可用 `--recent-hours`, `--stall-seconds` 和 `--timeout` 调整. 工具不查询消息, 标识符或路径, 不确认, 重放或修改记录. 共享前仍应检查汇总数量.
+报告显示状态计数, 最近失败和不确定项, 仍保留的更早不确定记录, 逾期待处理及较旧的 submitted/sending 记录. 使用 `--recent-hours`, `--stall-seconds`, `--inflight-seconds` (默认 1800) 和 `--timeout`. 较旧任务需人工检查, 不表示应自动重试. 不查询消息, 标识符或路径, 也不修改记录.
 
-默认退出码 0 表示报告生成成功. 使用 `--fail-on-attention` 时, 最近的失败或不确定项, 逾期待处理项或不识别的状态会返回 1. 退出码 2 表示未能生成报告. 统计只涵盖仍保留的记录, 不代表服务在线或消息已送达; 重新发送结果不确定的任务前请先检查服务. 工具支持 schema 28. 在线 WAL 库的主文件和 WAL/SHM 辅助文件必须保留在同一本地文件系统上.
+默认退出码 0 表示报告生成成功. `--fail-on-attention` 在最近失败或不确定项, 更早保留的不确定项, 逾期待处理或较旧运行中任务, 以及未知状态时返回 1. 退出码 2 表示没有报告. JSON report version 2 支持 schema 28 和 29. 较旧运行中记录不表示服务心跳或明确失败. 重新发送前检查服务, 对话和工作区. 在线 WAL 库主文件和 WAL/SHM 文件应保留在同一本地文件系统.
 
 ## 日志
 

@@ -138,7 +138,7 @@ TOML 解析后仅展开一次字符串引用: `$VAR`, `${VAR}`, `$$` 表示字�
 
 ### 子进程环境与隔离限制
 
-[`omp.Environment`](../internal/omp/env.go) 为原生 RPC, ACP, model-query, render/export, 删除和诊断子进程过滤父环境变量. `denylist` 继承除显式 deny 名称外的全部变量. 随附配置排除 `OMP_TELEGRAM_BOT_TOKEN`; 加载器不隐式过滤秘密变量名. 自定义 token 变量若未显式 deny, 仍会继承. `allowlist` 要求显式 `allow` 列表, 可为空, 仅传递列出且已存在的变量. 每种 mode 都拒绝另一种列表, 即使列表为空. Bridge 侧 TOML 展开独立于该子进程策略.
+[`omp.Environment`](../internal/omp/env.go) 过滤所有原生子进程环境. 加载器默认仅普通运行时名称, provider 凭据或兼容继承需显式选择. 默认 bot token 和 bridge 凭据展开引用的变量名被排除; 显式 allowlist 含此类名称时拒绝. 先单次展开再应用子进程策略. 名称过滤不是值扫描, 文件隔离或 OS 安全边界.
 
 显式配置下传递 provider 凭据是预期行为. 这不是 sandbox: 不传 `HOME` 或某个 token 变量, 不能阻止同用户文件/进程访问, 工具读取其他凭据副本或出站网络. 应使用可信 OMP 代码, 必要时通过部署层隔离. Bridge 不自动批准工具操作.
 
@@ -927,7 +927,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 
 ### Schema 与迁移边界
 
-`PRAGMA user_version` 当前为 **28**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-27 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用. 仅支持 schema 27 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
+`PRAGMA user_version` 当前为 **29**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-28 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用. 仅支持 schema 27 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交. Schema 29 添加明确 UI-only receipt 和随 inbox 清理的触发器.
 
 | 表 | 身份与保留内容 | 职责 |
 | --- | --- | --- |
@@ -1173,12 +1173,12 @@ Recipe 要求显式提供可执行文件路径, 设置 `OMP_TELEGRAM_TEST_OMP`, 
 
 应用版本来自 [`main.go`](../cmd/omp-telegram/main.go) 的 `Version`, 可用 `-ldflags "-X main.Version=..."` 覆盖. `--version`, `-v`, `/help`, `/start` 使用同一 display version, 构建信息可用时附带 Git revision/dirty 标记. 应用版本与 SQLite schema 版本独立.
 
-[发布工作流](../.github/workflows/release.yaml) 响应 `main` push, PR 和手动触发. 根据 `go.mod` 选择 Go, 格式和依赖一致性检查只在 amd64 执行一次, 保留 Linux amd64/arm64 原生 runner 的 `govulncheck`, vet 和普通测试. 每个架构的普通测试拆成两个独立分片, amd64 race 覆盖拆成四个独立分片. [分片执行器](../.github/scripts/test-shard.sh) 使用一致的 Go flags 发现全部 Test/Fuzz/Example 根测试名, 按稳定 checksum 分配每个唯一名称, 不维护白名单. 每个根测试的全部子测试及 fuzz seeds 一起运行, 新增根测试自动纳入. 独立进程不共享测试全局变量或环境修改. 发现失败会使该分片失败; 现有 CI 门禁和发布要求所有分片成功. 测试使用 `-count=1 -vet=off`, 每个架构仍执行一次完整 vet 和漏洞检查. 仅第零片以 CGO disabled 构建, 实跑 version/help, 上传二进制和 LICENSE 的 `.txz` 归档; 发布包附带 `SHA256SUMS`. 迁移 Extension 内嵌于二进制, 只在配置开关启用时加载.
+[发布工作流](../.github/workflows/release.yaml) 响应 `main` 及 `Codex` push, PR 和手动触发. 根据 `go.mod` 选择 Go, 格式和依赖一致性检查只在 amd64 执行一次, 保留 Linux amd64/arm64 原生 runner 的 `govulncheck`, vet 和普通测试. 每个架构的普通测试拆成两个独立分片, amd64 race 覆盖拆成四个独立分片. [分片执行器](../.github/scripts/test-shard.sh) 使用一致的 Go flags 发现全部 Test/Fuzz/Example 根测试名, 按稳定 checksum 分配每个唯一名称, 不维护白名单. 每个根测试的全部子测试及 fuzz seeds 一起运行, 新增根测试自动纳入. 独立进程不共享测试全局变量或环境修改. 发现失败会使该分片失败; 现有 CI 门禁和发布要求所有分片成功. 测试使用 `-count=1 -vet=off`, 每个架构仍执行一次完整 vet 和漏洞检查. 仅第零片以 CGO disabled 构建, 实跑 version/help, 上传二进制和 LICENSE 的 `.txz` 归档; 发布包附带 `SHA256SUMS`. 迁移 Extension 内嵌于二进制, 只在配置开关启用时加载.
 
 工作流固定 `govulncheck` 版本. 升级 Go 时还需选择 `x/tools` SSA 实现支持新 Go 语法的扫描器. 扫描器崩溃仍须使 CI 失败, 不通过忽略错误或降低扫描深度绕过兼容问题.
 
 缓存 action 固定到 commit SHA, 使用 Node.js 24. Go module 和编译缓存按 runner OS/架构, build/race job 及依赖文件 hash 隔离. 每个源码 revision 使用新缓存键, 恢复前一个兼容缓存, 无需等待 `go.sum` 变化才能更新编译产物. 相同架构和 job 类型的分片共享兼容的编译缓存; 不可变缓存只接受一个并发保存. 新缓存前缀的首次运行是冷缓存; `-count=1` 保证普通及 race 测试不依赖已缓存结果跳过执行. 分片用额外 runner 启动开销换取关键路径缩短, 不减少覆盖或放宽测试超时.
 
-`main` 上的新源码版本创建正式 release, 不移动已有版本 tag. 其他符合条件的运行发布滚动 `dev-latest` prerelease. 同仓库 PR 构建/发布真实 head commit; fork PR 只构建, 不发布. 只有 release job 有仓库内容写权限. 发布串行化, workflow 只替换滚动 prerelease tag 或创建新版本 tag. 发布要求显式更新源码版本, 不等于升级数据库 schema.
+仅 main push 和 main 上的手动触发可发布. Codex push 与所有 PR (含同仓库) 仅构建测试. 普通 Go, race, vet 和离线 Python 验证必须通过. 只有 release job 有内容写权限.
 
 替换 `dev-latest` 时, draft 和 release 删除最多尝试六次, 间隔五秒. 删除返回 HTTP 404 视为已完成, 包括响应丢失后的重试; 重试耗尽则发布失败. Release 创建不重试, 因为其执行结果可能不确定.
