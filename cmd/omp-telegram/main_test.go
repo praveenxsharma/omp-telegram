@@ -328,3 +328,58 @@ func TestDaemonLockRejectsSymlink(t *testing.T) {
 		t.Fatal("daemon lock followed a symlink")
 	}
 }
+
+func TestStrictLintDoesNotPrepareRuntimeOrExposeInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		extra  string
+		wantOK bool
+	}{
+		{"valid", "", true},
+		{"unknown", "[future]\nSECRET_SETTING = 'SECRET_VALUE'\n", false},
+		{"invalid-known", "[logging]\nlevel = '${SECRET_MISSING_ENV_FOR_LINT}'\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := cliConfig(t, tc.extra)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = bytes.Replace(data, []byte("[omp]\n"), []byte("[omp]\nmigration_extension = true\n"), 1)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, diagnostics, err := cliCommand(t, false, "--lint", "-c", path)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("lint: stdout=%q stderr=%q err=%v", out, diagnostics, err)
+			}
+			if tc.wantOK && (out != "configuration lint passed\n" || diagnostics != "") {
+				t.Fatalf("unexpected success: %q %q", out, diagnostics)
+			}
+			if !tc.wantOK && out != "" {
+				t.Fatalf("unexpected stdout: %q", out)
+			}
+			if tc.name == "unknown" && (!strings.Contains(diagnostics, "line ") || !strings.Contains(diagnostics, "column ")) {
+				t.Fatalf("missing location: %q", diagnostics)
+			}
+			if strings.Contains(diagnostics, "SECRET") || strings.Contains(diagnostics, path) {
+				t.Fatalf("sensitive diagnostics: %q", diagnostics)
+			}
+			for _, name := range []string{"data", "workspace"} {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(path), name)); !os.IsNotExist(err) {
+					t.Fatalf("lint created or accessed unexpected %s: %v", name, err)
+				}
+			}
+		})
+	}
+	path := cliConfig(t, "")
+	out, diag, err := cliCommand(t, false, "--check", "--lint", "-c", path)
+	if err == nil || out != "" || !strings.Contains(diag, "choose either") {
+		t.Fatalf("ambiguous check modes: %q %q %v", out, diag, err)
+	}
+	for _, badArgs := range [][]string{{"--lint", "unexpected"}, {"--version", "--lint"}} {
+		if _, _, err := cliCommand(t, false, badArgs...); err == nil {
+			t.Fatal("lint accepted unrelated command arguments")
+		}
+	}
+}

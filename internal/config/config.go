@@ -124,7 +124,25 @@ type loggingComponentFileConfig struct {
 	Media    *string `toml:"media"`
 }
 
+type loadMode int
+
+const (
+	prepareRuntime loadMode = iota
+	inspectOnly
+)
+
 func Load(path string) (Config, error) {
+	return loadForExecutable(path, prepareRuntime)
+}
+
+// Lint shares runtime setting validation without creating directories or extracting extensions.
+// Return only unknown-field locations, never the resolved credentials or arguments.
+func Lint(path string) ([]UnknownField, error) {
+	c, err := loadForExecutable(path, inspectOnly)
+	return c.UnknownFields, err
+}
+
+func loadForExecutable(path string, mode loadMode) (Config, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return Config{}, errors.New("cannot locate bridge executable")
@@ -133,10 +151,14 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, errors.New("cannot resolve bridge executable")
 	}
-	return load(path, filepath.Dir(executable))
+	return loadWithMode(path, filepath.Dir(executable), mode)
 }
 
 func load(path, baseDir string) (Config, error) {
+	return loadWithMode(path, baseDir, prepareRuntime)
+}
+
+func loadWithMode(path, baseDir string, loadBehavior loadMode) (Config, error) {
 	implicit := path == ""
 	if path == "" {
 		path = filepath.Join(baseDir, "config.toml")
@@ -411,11 +433,14 @@ func load(path, baseDir string) (Config, error) {
 		workspace = filepath.Join(baseDir, workspace)
 	}
 	c.WorkspaceRoot = workspace
-	if err = os.MkdirAll(c.WorkspaceRoot, 0700); err != nil {
-		return c, errors.New("storage.workspace_root must be a writable directory")
-	}
 	if !filepath.IsAbs(c.DataDir) {
 		c.DataDir = filepath.Join(baseDir, c.DataDir)
+	}
+	if loadBehavior == inspectOnly {
+		return c, nil
+	}
+	if err = os.MkdirAll(c.WorkspaceRoot, 0700); err != nil {
+		return c, errors.New("storage.workspace_root must be a writable directory")
 	}
 	if err = os.MkdirAll(c.DataDir, 0700); err != nil {
 		return c, errors.New("storage.data_dir must be a writable directory")

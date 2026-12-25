@@ -52,11 +52,36 @@ func run() int {
 	path := flag.String("config", "", "TOML configuration file (--config or -c; default: executable-adjacent config.toml, otherwise embedded defaults)")
 	flag.StringVar(path, "c", "", "short form of --config")
 	check := flag.Bool("check", false, "validate configuration without connecting (--check)")
+	lint := flag.Bool("lint", false, "validate settings without writing; fail on unknown fields")
 	version := flag.Bool("version", false, "show application version and exit")
 	flag.BoolVar(version, "v", false, "short form of --version")
 	flag.Parse()
+	if *lint && (*version || flag.NArg() != 0) {
+		fmt.Fprintln(os.Stderr, "--lint accepts only a configuration flag, not a version flag or positional arguments")
+		return 2
+	}
 	if *version {
 		fmt.Printf("omp-telegram %s\n", displayVersion())
+		return 0
+	}
+	if *lint {
+		if *check {
+			fmt.Fprintln(os.Stderr, "choose either --lint (no writes) or --check (runtime preparation)")
+			return 2
+		}
+		unknown, err := config.Lint(*path)
+		for _, field := range unknown {
+			fmt.Fprintf(os.Stderr, "unknown configuration setting at line %d, column %d\n", field.Line, field.Column)
+		}
+		if err != nil {
+			// Parse errors and environment variable names may contain sensitive user input.
+			fmt.Fprintln(os.Stderr, "configuration invalid: check TOML, required settings, environment and OMP executable")
+			return 1
+		}
+		if len(unknown) != 0 {
+			return 1
+		}
+		fmt.Println("configuration lint passed")
 		return 0
 	}
 	c, e := config.Load(*path)
