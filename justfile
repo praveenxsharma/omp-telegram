@@ -31,6 +31,10 @@ test *args:
     umask 0077
     go test ./... "$@"
 
+# Run the offline queue-report suite using only synthetic SQLite stores.
+test-ops:
+    python3 -B -m unittest discover -s tools/ops -v
+
 # Run a stable CI shard without changing test coverage or service state.
 [positional-arguments]
 test-shard shard count *args:
