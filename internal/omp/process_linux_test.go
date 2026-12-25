@@ -27,6 +27,21 @@ func init() {
 			os.Exit(91)
 		}
 	}
+	// These are fixture executables, not user processes. On cleanup the controller
+	// releases only its private fixture; the fallback bounds orphan lifetime if
+	// the test runner itself is interrupted. The daemon death assertion runs well
+	// before this bound and still independently requires SIGTERM via Wait4.
+	waitForRelease := func() {
+		path := filepath.Join(os.Getenv("OMP_DEATH_DIR"), "release")
+		deadline := time.Now().Add(time.Minute)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		os.Exit(95)
+	}
 	switch role {
 	case "daemon":
 		cfg := Config{Binary: os.Args[0], CWD: os.Getenv("OMP_DEATH_DIR")}
@@ -45,9 +60,7 @@ func init() {
 			os.Exit(93)
 		}
 		mark("shell", cmd.Process.Pid)
-		for {
-			time.Sleep(time.Hour)
-		}
+		waitForRelease()
 	case "tool":
 		mark("tool", os.Getpid())
 		cmd := exec.Command(os.Args[0])
@@ -61,9 +74,7 @@ func init() {
 		os.Exit(0)
 	case "grandchild":
 		mark("grandchild", os.Getpid())
-		for {
-			time.Sleep(time.Hour)
-		}
+		waitForRelease()
 	}
 }
 
@@ -83,13 +94,6 @@ func TestParentDeathSignalsDirectChild(t *testing.T) {
 		return
 	}
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	fd, err := unix.PidfdOpen(os.Getpid(), 0)
-	if err != nil {
-		t.Skipf("pidfd cleanup is unavailable: %v", err)
-	}
-	if err = unix.Close(fd); err != nil {
 		t.Fatal(err)
 	}
 	daemon := exec.Command(os.Args[0])
@@ -178,40 +182,29 @@ func TestParentDeathSignalsDirectChild(t *testing.T) {
 	}
 }
 
-// Kill only children of this isolated subreaper, using pidfds to prevent PID
-// reuse from targeting unrelated processes. Repeated adoption handles setsid
-// descendants as their fixture parents die. Wait4 reaps every adopted child.
+// Release only our fixture processes, then require the isolated subreaper to
+// reap every adopted descendant. Do not depend on optional /proc/*/children
+// listings, which may be missing in restricted Linux environments.
 func reapDeathFixture(t *testing.T) {
 	t.Helper()
+	if err := os.WriteFile(filepath.Join(os.Getenv("OMP_DEATH_DIR"), "release"), nil, 0600); err != nil {
+		t.Errorf("release fixture descendants: %v", err)
+		return
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		paths, err := filepath.Glob("/proc/self/task/*/children")
-		if err != nil {
-			t.Fatal(err)
+		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
+		switch {
+		case err == unix.ECHILD:
+			return
+		case err == unix.EINTR || pid > 0:
+			continue
+		case err != nil:
+			t.Errorf("reap fixture descendants: %v", err)
+			return
+		default:
+			time.Sleep(10 * time.Millisecond)
 		}
-		for _, path := range paths {
-			data, _ := os.ReadFile(path)
-			for _, text := range strings.Fields(string(data)) {
-				pid, _ := strconv.Atoi(text)
-				fd, err := unix.PidfdOpen(pid, 0)
-				if err != nil {
-					t.Errorf("open fixture child pidfd: %v", err)
-					continue
-				}
-				_ = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
-				_ = unix.Close(fd)
-			}
-		}
-		for {
-			pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
-			if err == unix.ECHILD {
-				return
-			}
-			if err != nil || pid == 0 {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	t.Error("fixture descendants not fully reaped before cleanup deadline")
 }
